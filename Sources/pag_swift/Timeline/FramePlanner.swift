@@ -1,29 +1,3 @@
-/// 非主 actor 的共同场景求值入口；消费一次性准备资源，输出已支持内容的完整计划。
-enum FramePlanner {
-    /// 从已准备快照生成计划；不重建静态路径或触碰 drawable，取消保留 CancellationError。
-    @concurrent static func prepare(_ scene: PreparedScene, at time: PAGTime,
-                                     targetSize: PAGSize, scale: Double, mode: PAGScaleMode,
-                                     maximumBytes: Int = 64 * 1024 * 1024,
-                                     isPlaying: Bool = false,
-                                     auxiliaryTime: PAGTime = .zero,
-                                     imageAnimationTime: PAGTime = .zero,
-                                     waitsForAnimatedImages: Bool = true) async throws -> PreparedFrame {
-        try Task.checkCancellation()
-        guard maximumBytes > 0 else { throw PAGError.invalidArgument("maximumFramePlanBytes") }
-        let composition = scene.composition
-        if !waitsForAnimatedImages {
-            try await scene.animatedImages?.retainMaterials(scene.animatedMaterialIDs, isPlaying: isPlaying)
-        }
-        let sample = try SceneTiming.root(at: time, in: composition.storage)
-        let display = try DisplayTransform(contentSize: composition.size, targetSize: targetSize, scale: scale, mode: mode)
-        var builder = FramePlanBuilder(scene: scene, time: sample, display: display,
-                                       budget: FramePlanBudget(limit: maximumBytes), isPlaying: isPlaying,
-                                       auxiliaryTime: auxiliaryTime, imageAnimationTime: imageAnimationTime,
-                                       waitsForAnimatedImages: waitsForAnimatedImages)
-        return try await builder.build()
-    }
-}
-
 /// 一次调用独占的计划构建状态；所有增长在预算检查后执行，不进入公开场景快照。
 struct FramePlanBuilder {
     /// 此次安装的不可变准备结果，几何和快照属于同一文档。
@@ -228,36 +202,13 @@ struct FramePlanBuilder {
             case let .solid(size, color):
                 try append(.solid(FrameSolid(layerID: instance.id, size: size, color: color, matrix: matrix,
                                               opacity: contentOpacity)))
-            case .image(let id):
-                try await image(resourceID: id, instance: instance, matrix: matrix,
-                          opacity: contentOpacity, contentTime: localTime.contentTime,
-                          motionTile: layer.motionTile.map { try $0.value(at: frame) },
-                          motionBlur: try sampleMotionBlur(layer: layer, instance: instance,
-                              contentFrame: localTime.contentFrame, current: transform.matrix),
-                          bulge: try layer.bulge?.value(at: frame),
-                          cornerPin: try layer.cornerPin?.value(at: frame))
-            case let .precomposition(id, startFrame):
-                guard let childIndex = storage.compositionIndices[id] else {
-                    throw SceneValidator.invalid("missingCompositionReference")
-                }
-                let child = storage.compositions[childIndex]
-                let childFrame = try SceneTiming.precomposition(at: frame, startFrame: startFrame,
-                                                                 parentRate: source.frameRate, child: child)
-                let motionBlur = try sampleMotionBlur(layer: layer, instance: instance,
-                    contentFrame: localTime.contentFrame, current: transform.matrix)
-                try await enter(compositionIndex: childIndex, instances: instance.children, frame: childFrame,
-                          matrix: matrix, opacity: contentOpacity, layerID: instance.id,
-                          hasLayerMask: hasLayerMask, hasDropShadow: hasDropShadow,
-                          blendMode: layer.blendMode, levelsGreenOnly: layer.levelsGreenOnly,
-                          motionTile: try layer.motionTile.map { try FrameMotionTile($0.value(at: frame),
-                              compositionSize: child.size) }, motionBlur: motionBlur,
-                          glow: try layer.glow?.value(at: frame),
-                          fastBlur: try layer.fastBlur?.value(at: frame),
-                          tileGlowBulge: try layer.bulge?.value(at: frame))
-                enteredPrecomposition = true
+            case .image, .precomposition, .shape:
+                // 三类内容复用同一个暂停点，恢复后仍在外层按原顺序闭合图层效果。
+                enteredPrecomposition = try await appendAsyncLayerContent(layer, instance: instance,
+                    frame: frame, localTime: localTime, localMatrix: transform.matrix, matrix: matrix,
+                    opacity: contentOpacity, parentRate: source.frameRate,
+                    hasLayerMask: hasLayerMask, hasDropShadow: hasDropShadow)
             case .null: break
-            case .shape:
-                try await shape(instance: instance, frame: frame, matrix: matrix, opacity: contentOpacity)
             case .text:
                 try text(instance: instance, frame: frame, matrix: matrix, opacity: contentOpacity,
                     compositionSize: source.size, compositionMatrix: stack[index].matrix,
@@ -272,6 +223,53 @@ struct FramePlanBuilder {
         return PreparedFrame(plan: FramePlan(time: time, targetBounds: display.clipRect, commands: commands),
                              images: images, shapes: shapes, texts: texts, videos: videos,
                              placeholderIDs: placeholderIDs, marqueeIDs: marqueeIDs)
+    }
+
+    /// 生成需要异步准备的图层内容，成功入栈预合成时返回 true。准备失败或取消沿用原错误。
+    @inline(never)
+    private mutating func appendAsyncLayerContent(
+        _ layer: SourceLayer, instance: LayerInstance, frame: Int64, localTime: LayerSampleTime,
+        localMatrix: SceneAffine, matrix: SceneAffine, opacity: Double, parentRate: Double,
+        hasLayerMask: Bool, hasDropShadow: Bool
+    ) async throws -> Bool {
+        switch layer.content {
+        // 图片保留原内容时钟和效果采样参数，媒体准备的失败直接终止本帧。
+        case .image(let id):
+            try await image(resourceID: id, instance: instance, matrix: matrix,
+                      opacity: opacity, contentTime: localTime.contentTime,
+                      motionTile: layer.motionTile.map { try $0.value(at: frame) },
+                      motionBlur: try sampleMotionBlur(layer: layer, instance: instance,
+                          contentFrame: localTime.contentFrame, current: localMatrix),
+                      bulge: try layer.bulge?.value(at: frame),
+                      cornerPin: try layer.cornerPin?.value(at: frame))
+        // 只有子合成入栈成功后，外层才把效果收尾交给栈。
+        case let .precomposition(id, startFrame):
+            let storage = composition.storage
+            guard let childIndex = storage.compositionIndices[id] else {
+                throw SceneValidator.invalid("missingCompositionReference")
+            }
+            let child = storage.compositions[childIndex]
+            let childFrame = try SceneTiming.precomposition(at: frame, startFrame: startFrame,
+                                                             parentRate: parentRate, child: child)
+            let motionBlur = try sampleMotionBlur(layer: layer, instance: instance,
+                contentFrame: localTime.contentFrame, current: localMatrix)
+            try await enter(compositionIndex: childIndex, instances: instance.children, frame: childFrame,
+                      matrix: matrix, opacity: opacity, layerID: instance.id,
+                      hasLayerMask: hasLayerMask, hasDropShadow: hasDropShadow,
+                      blendMode: layer.blendMode, levelsGreenOnly: layer.levelsGreenOnly,
+                      motionTile: try layer.motionTile.map { try FrameMotionTile($0.value(at: frame),
+                          compositionSize: child.size) }, motionBlur: motionBlur,
+                      glow: try layer.glow?.value(at: frame),
+                      fastBlur: try layer.fastBlur?.value(at: frame),
+                      tileGlowBulge: try layer.bulge?.value(at: frame))
+            return true
+        // 形状的异步准备仍在现有预算内，完成后由外层闭合效果。
+        case .shape:
+            try await shape(instance: instance, frame: frame, matrix: matrix, opacity: opacity)
+        // 其余内容在 build 中同步处理，只有上述三类会进入此方法。
+        case .solid, .null, .text: break
+        }
+        return false
     }
 
     /// 进入一个根/预合成实例；Vector候选将定义clip放进Picture，实例alpha留在范围外。
